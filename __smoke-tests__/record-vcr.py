@@ -46,6 +46,7 @@ class ConnectorTapTestRunner(VCRTapTestRunner):
     }
 
     def scrub_response_body(self, body, faker, cache):
+        """Retain structural unsupported-field names without exposing error details."""
         scrubbed = super().scrub_response_body(body, faker, cache)
         try:
             source = xmltodict.parse(body)
