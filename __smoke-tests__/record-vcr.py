@@ -39,8 +39,6 @@ class ConnectorTapTestRunner(VCRTapTestRunner):
         "ENTRY_DATE",
         "ACCESSTIME",
         "updatedAt",
-        # The tap parses unsupported field names here to retry without them.
-        "description2",
     }
 
     def module(self) -> str:
