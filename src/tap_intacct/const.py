@@ -137,4 +137,15 @@ IGNORE_FIELDS =["PASSWORD"]
 
 GET_BY_DATE_FIELD = "WHENMODIFIED"
 
+# Streams that, on full syncs, are chunked by an integer ID column instead of by date.
+# GLDETAIL is a view with heavily clustered WHENMODIFIED values; request cost is driven by
+# the number of matched rows, so we bound it with fixed-width key ranges (HGI-11784).
+ID_CHUNK_KEYS = {
+    "general_ledger_details": "GLENTRYKEY",
+}
+ID_CHUNKED_STREAMS = frozenset(ID_CHUNK_KEYS)
+DEFAULT_ID_CHUNK_SIZE = 100_000
+DEFAULT_ID_PAGE_SIZE = 2000
+MAX_PAGE_SIZE = 2000  # Intacct query API maximum
+
 DEFAULT_API_URL = 'https://api.intacct.com/ia/xml/xmlgw.phtml'

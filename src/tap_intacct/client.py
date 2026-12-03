@@ -29,7 +29,17 @@ from tap_intacct.exceptions import (
     InvalidRequest,
     AuthFailure
 )
-from tap_intacct.const import GET_BY_DATE_FIELD, INTACCT_OBJECTS, KEY_PROPERTIES, REP_KEYS
+from tap_intacct.const import (
+    DEFAULT_ID_CHUNK_SIZE,
+    DEFAULT_ID_PAGE_SIZE,
+    GET_BY_DATE_FIELD,
+    ID_CHUNK_KEYS,
+    ID_CHUNKED_STREAMS,
+    INTACCT_OBJECTS,
+    KEY_PROPERTIES,
+    MAX_PAGE_SIZE,
+    REP_KEYS,
+)
 
 from http.client import RemoteDisconnected
 from bs4 import BeautifulSoup
@@ -451,6 +461,9 @@ class SageIntacctSDK:
         is_custom_object: bool = False,
         _chunked: bool = False,
         probe: bool = False,
+        full_sync: bool = False,
+        chunk_size: Optional[int] = None,
+        page_size: Optional[int] = None,
     ) -> List[Dict]:
         """
         Get multiple objects of a single type from Sage Intacct, filtered by GET_BY_DATE_FIELD (WHENMODIFIED) date.
@@ -458,6 +471,20 @@ class SageIntacctSDK:
         Returns:
             List of Dict in object_type schema.
         """
+        # GLDETAIL is a view and WHENMODIFIED is often heavily clustered (e.g. 1.6M rows
+        # modified on a single day), so date chunking can't bound the request cost.
+        # On full syncs, chunk by GLENTRYKEY ranges instead (see HGI-11784).
+        if object_type in ID_CHUNKED_STREAMS and full_sync and not _chunked:
+            yield from self._get_by_id_chunks(
+                object_type=object_type,
+                fields=fields,
+                from_date=from_date,
+                to_date=to_date,
+                chunk_size=chunk_size or DEFAULT_ID_CHUNK_SIZE,
+                page_size=min(page_size or DEFAULT_ID_PAGE_SIZE, MAX_PAGE_SIZE),
+            )
+            return
+
         # Chunk GLENTRY by year so offset stays shallow on full syncs.
         if object_type == "general_ledger_journal_entry_lines" and not _chunked and not probe:
             cursor = from_date
@@ -585,6 +612,133 @@ class SageIntacctSDK:
 
             offset = offset + pagesize
             
+    def _query_one(self, object_name: str, select, filt: Optional[Dict], order: Dict, pagesize: int, offset: int = 0) -> Dict:
+        query = {
+            'object': object_name,
+            'select': {'field': select},
+            'options': {'showprivate': 'true'},
+            'orderby': {'order': order},
+            'pagesize': pagesize,
+            'offset': offset,
+        }
+        if filt:
+            query['filter'] = filt
+        return self.format_and_send_request({'query': query})
+
+    def get_id_chunk_bounds(self, object_type: str):
+        """
+        Returns (min_key, max_key, total_count) of the chunk key for an ID-chunked stream,
+        or None if the object has no records.
+        """
+        object_name = INTACCT_OBJECTS[object_type]
+        key = ID_CHUNK_KEYS[object_type]
+        first = self._query_one(object_name, [key], None, {'field': key, 'ascending': None}, 1)
+        total = int(first['data']['@totalcount'])
+        if total == 0 or object_name not in first['data']:
+            return None
+        last = self._query_one(object_name, [key], None, {'field': key, 'descending': None}, 1)
+
+        def _key_of(resp):
+            rec = resp['data'][object_name]
+            rec = rec[0] if isinstance(rec, list) else rec
+            return int(rec[key])
+
+        return _key_of(first), _key_of(last), total
+
+    @staticmethod
+    def build_id_chunk_filter(
+        object_type: str, lo: int, hi: int, from_date: dt.datetime, to_date: dt.datetime
+    ) -> Dict:
+        """Filter for key in [lo, hi) and rep_key within [from_date, to_date]."""
+        key = ID_CHUNK_KEYS[object_type]
+        rep_key = REP_KEYS.get(object_type, GET_BY_DATE_FIELD)
+        return {
+            'and': {
+                'greaterthanorequalto': [
+                    {'field': key, 'value': str(lo)},
+                    {'field': rep_key, 'value': _format_date_for_intacct(from_date, object_type)},
+                ],
+                'lessthan': {'field': key, 'value': str(hi)},
+                'lessthanorequalto': {
+                    'field': rep_key,
+                    'value': _format_date_for_intacct(to_date, object_type),
+                },
+            }
+        }
+
+    def _get_by_id_chunks(
+        self,
+        *,
+        object_type: str,
+        fields: List[str],
+        from_date: dt.datetime,
+        to_date: dt.datetime,
+        chunk_size: int,
+        page_size: int,
+    ):
+        """
+        Full-sync reader that walks the object in disjoint, fixed-width ID ranges so that
+        the number of rows matched (and therefore the cost) of each request stays bounded.
+        Offset pagination inside a chunk is cheap; the cost is driven by the matched row count.
+        """
+        object_name = INTACCT_OBJECTS[object_type]
+        pk = KEY_PROPERTIES[object_type][0]
+        # Same lower bound semantics as the date-based path.
+        from_date = from_date + dt.timedelta(seconds=1)
+
+        bounds = self.get_id_chunk_bounds(object_type)
+        if not bounds:
+            logger.info(f"No records found for {object_type}")
+            return
+        min_key, max_key, unfiltered_total = bounds
+        logger.info(
+            f"Chunking {object_type} by {ID_CHUNK_KEYS[object_type]}: keys {min_key}..{max_key}, "
+            f"{unfiltered_total} total records, chunk_size={chunk_size}, page_size={page_size}"
+        )
+
+        total_matched = 0
+        total_yielded = 0
+        for lo in range(min_key, max_key + 1, chunk_size):
+            hi = lo + chunk_size
+            filt = self.build_id_chunk_filter(object_type, lo, hi, from_date, to_date)
+            offset = 0
+            count = None
+            chunk_yielded = 0
+            while count is None or offset < count:
+                response = self._query_one(
+                    object_name, fields, filt, {'field': pk, 'ascending': None}, page_size, offset
+                )
+                if count is None:
+                    count = int(response['data']['@totalcount'])
+                    total_matched += count
+                    logger.info(
+                        f"{object_type} chunk [{lo}, {hi}): {count} records"
+                    )
+                    if count == 0:
+                        break
+                records = response['data'].get(object_name, [])
+                # When only 1 object is found, Intacct returns a dict, otherwise it returns a list of dicts.
+                if isinstance(records, dict):
+                    records = [records]
+                for record in records:
+                    chunk_yielded += 1
+                    yield record
+                if not records:
+                    break
+                offset += page_size
+            if chunk_yielded != count:
+                logger.warning(
+                    f"{object_type} chunk [{lo}, {hi}): expected {count} records but received {chunk_yielded}"
+                )
+            total_yielded += chunk_yielded
+
+        logger.info(
+            f"{object_type}: chunk totals matched={total_matched}, yielded={total_yielded}, "
+            f"unfiltered total={unfiltered_total}"
+        )
+        if total_yielded != total_matched:
+            logger.warning(f"{object_type}: yielded {total_yielded} records but chunk counts summed to {total_matched}")
+
     def persist_attachments(self, supdoc_id: str, object_name: str, output_dir: str):
         """
         Get attachments for a given object type and record number.
