@@ -51,6 +51,15 @@ from .const import GET_BY_DATE_FIELD, INTACCT_OBJECTS, KEY_PROPERTIES, REP_KEYS
 
 logger = singer.get_logger()
 
+
+def _positive_id_chunk_param(value: Optional[int], default: int, name: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
 class InvalidXmlResponse(Exception):
     pass
 class BadGatewayError(Exception):
@@ -474,14 +483,21 @@ class SageIntacctSDK:
         # GLDETAIL is a view and WHENMODIFIED is often heavily clustered (e.g. 1.6M rows
         # modified on a single day), so date chunking can't bound the request cost.
         # On full syncs, chunk by GLENTRYKEY ranges instead (see HGI-11784).
-        if object_type in ID_CHUNKED_STREAMS and full_sync and not _chunked:
+        if object_type in ID_CHUNKED_STREAMS and full_sync and not _chunked and not probe:
             yield from self._get_by_id_chunks(
                 object_type=object_type,
                 fields=fields,
                 from_date=from_date,
                 to_date=to_date,
-                chunk_size=chunk_size or DEFAULT_ID_CHUNK_SIZE,
-                page_size=min(page_size or DEFAULT_ID_PAGE_SIZE, MAX_PAGE_SIZE),
+                chunk_size=_positive_id_chunk_param(
+                    chunk_size, DEFAULT_ID_CHUNK_SIZE, "id_chunk_size"
+                ),
+                page_size=min(
+                    _positive_id_chunk_param(
+                        page_size, DEFAULT_ID_PAGE_SIZE, "id_chunk_page_size"
+                    ),
+                    MAX_PAGE_SIZE,
+                ),
             )
             return
 

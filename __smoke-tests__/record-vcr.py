@@ -24,10 +24,12 @@ class ConnectorTapTestRunner(VCRTapTestRunner):
     PRESERVE_KEYS = {
         "status",
         "endpoint",
+        "uniqueid",
         "@totalcount",
         "objectName",
         "userDefinedDimension",
         # key_properties (scrubbed numeric PKs collide in compare)
+        "GLENTRYKEY",
         "RECORDNO",
         "VENDORID",
         "DEPARTMENTID",
