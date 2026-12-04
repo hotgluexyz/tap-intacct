@@ -344,6 +344,13 @@ def sync_stream(stream: str) -> None:
     bookmark = from_datetime
     fields = Context.get_selected_fields(stream)
 
+    # Full sync = no bookmark for this stream. Some streams are chunked by ID on full syncs.
+    chunk_kwargs = dict(
+        full_sync=stream not in Context.state,
+        chunk_size=Context.config.get('id_chunk_size'),
+        page_size=Context.config.get('id_chunk_page_size'),
+    )
+
     # Special handling for dimensions - getDimensions doesn't support date-based queries
     if stream == 'dimensions':
         logger.info("Fetching all dimensions using getDimensions API")
@@ -382,6 +389,7 @@ def sync_stream(stream: str) -> None:
             from_date=from_datetime,
             to_date=to_datetime,
             probe=True,
+            **chunk_kwargs,
         )
         logger.info(f"Checking if all fields are supported for {stream}")
         # Test getting a record
@@ -412,6 +420,7 @@ def sync_stream(stream: str) -> None:
         fields=fields,
         from_date=from_datetime,
         to_date=to_datetime,
+        **chunk_kwargs,
     )
 
     first_iteration = True
