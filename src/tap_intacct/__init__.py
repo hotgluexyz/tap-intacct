@@ -217,6 +217,7 @@ def get_stream_schema(stream: str, client) -> Dict:
                     'CREATEDBY': {'type': ['null', 'string']},
                     'MODIFIEDBY': {'type': ['null', 'string']},
                     'RECORD_URL': {'type': ['null', 'string']},
+                    'ASSETID': {'type': ['null', 'string']},
                 },
                 'required': ['RECORDNO'],
                 'stream_meta': {}
